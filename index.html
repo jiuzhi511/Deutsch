@@ -638,31 +638,48 @@ button {
   font-size: 12px;
   color: var(--ink-3);
 }
+.hint-desktop { display: none; }
+.hint-touch { display: inline; }
 
 /* Action buttons below flashcard */
 .fc-actions {
   margin-top: 14px;
   display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 10px;
+  grid-template-columns: 54px 1fr 1fr;
+  gap: 8px;
 }
 
-.fc-actions.single {
-  grid-template-columns: 1fr;
+.fc-actions.pre-flip {
+  grid-template-columns: auto 1fr;
 }
 
 .big-btn {
   height: 54px;
   border-radius: var(--radius-btn);
-  font-size: 16px;
+  font-size: 15.5px;
   font-weight: 700;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 8px;
-  transition: transform .12s, background .15s, border-color .15s;
+  gap: 6px;
+  transition: transform .12s, background .15s, border-color .15s, opacity .15s;
 }
 .big-btn:active { transform: scale(.97); }
+.big-btn:disabled { opacity: .4; pointer-events: none; }
+
+.btn-prev {
+  background: var(--surface);
+  color: var(--ink-2);
+  border: 1.5px solid var(--border);
+  padding: 0 12px;
+  box-shadow: var(--shadow-sm);
+}
+.fc-actions:not(.pre-flip) .btn-prev {
+  padding: 0;
+}
+.fc-actions:not(.pre-flip) .btn-prev .prev-text {
+  display: none;
+}
 
 .btn-primary {
   background: var(--accent);
@@ -1415,6 +1432,9 @@ button {
   .brand-sub { display: inline; margin-left: 4px; }
   .app-main { padding: 18px 22px calc(var(--tabbar-h) + var(--safe-bottom) + 28px); }
   .flashcard { min-height: 350px; padding: 24px 28px 26px; }
+  .fc-actions { grid-template-columns: auto 1fr 1fr; gap: 10px; }
+  .fc-actions:not(.pre-flip) .btn-prev { padding: 0 16px; }
+  .fc-actions:not(.pre-flip) .btn-prev .prev-text { display: inline; }
   .choice-grid { grid-template-columns: repeat(2, 1fr); gap: 11px; }
   .word-grid { grid-template-columns: repeat(2, 1fr); gap: 10px; }
   .sheet-backdrop { align-items: center; padding: 20px; }
@@ -1429,8 +1449,13 @@ button {
   .toast { bottom: 26px; }
 }
 
-@media (hover: hover) and (pointer: fine) {
+@media (hover: hover) and (pointer: fine) and (min-width: 880px) {
   .kbd-hint { display: inline-block; }
+  .hint-desktop { display: inline; }
+  .hint-touch { display: none; }
+}
+
+@media (hover: hover) and (pointer: fine) {
   .choice-btn:hover:not(:disabled) { border-color: var(--border-strong); background: var(--surface-2); }
   .word-row:hover { border-color: var(--border-strong); }
 }
@@ -1506,7 +1531,8 @@ button {
         <span class="streak-pill" id="drillStreak">🔥 0 连击</span>
         <span id="drillAcc">正确率 —</span>
       </div>
-      <div style="display:flex;gap:6px;align-items:center;">
+      <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+        <button class="mini-pill" id="drillPrevBtn" disabled title="返回上一题 (↑)">↩ 上一题 <span class="kbd-hint">↑</span></button>
         <button class="mini-pill" id="drillMistakeBtn">仅错题 <span id="drillMistakeNum">0</span></button>
         <button class="mini-pill" id="drillInputToggle" style="display:none;">⌨️ 切拼写</button>
       </div>
@@ -1656,21 +1682,27 @@ const DEFAULT_STATE = {
   listMistakesOnly: false,
   mastered: [],
   mistakes: [],
-  bestStreak: 0
+  bestStreak: 0,
+  fcSession: null,       // { sig, queue: [id], index, revealed, history: [...] }
+  drillSessions: {}      // keyed by sub: { sig, queue, current, history, streak, right, total }
 };
+
+const VOCAB_MAP = new Map(VOCAB.map(x => [x.id, x]));
 
 let state = loadState();
 let masteredSet = new Set(state.mastered);
 let mistakeSet = new Set(state.mistakes);
 
-// Ephemeral session states
+// Session states (mirrored to state.fcSession / state.drillSessions on every step)
 let fcQueue = [];
 let fcIndex = 0;
 let fcRevealed = false;
+let fcHistory = [];
 
 let drillQueue = [];
 let drillCurrent = null;
 let drillAnswered = false;
+let drillHistory = [];
 let drillStreak = 0;
 let drillSessionRight = 0;
 let drillSessionTotal = 0;
@@ -1686,7 +1718,8 @@ function loadState() {
     return {
       ...structuredClone(DEFAULT_STATE),
       ...parsed,
-      masks: { ...DEFAULT_STATE.masks, ...(parsed.masks || {}) }
+      masks: { ...DEFAULT_STATE.masks, ...(parsed.masks || {}) },
+      drillSessions: parsed.drillSessions && typeof parsed.drillSessions === "object" ? parsed.drillSessions : {}
     };
   } catch {
     return structuredClone(DEFAULT_STATE);
@@ -1698,6 +1731,11 @@ function saveState() {
   state.mistakes = Array.from(mistakeSet);
   try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch {}
 }
+
+window.addEventListener("pagehide", saveState);
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") saveState();
+});
 
 /* ================= HELPERS ================= */
 function esc(s) {
@@ -1840,13 +1878,71 @@ function switchTab(tab) {
 }
 
 /* ================= FLASHCARDS ================= */
+function getFlashFilterSig() {
+  return `${state.lessons.join(",")}|${state.tier}|${state.pos}|${state.fcMistakesOnly ? 1 : 0}|${state.fcShuffle ? 1 : 0}`;
+}
+
+function persistFlashSession() {
+  state.fcSession = {
+    sig: getFlashFilterSig(),
+    queue: fcQueue.map(x => x.id),
+    index: fcIndex,
+    revealed: fcRevealed,
+    history: fcHistory.slice(-60)
+  };
+}
+
 function rebuildFlashQueue() {
   let pool = getBaseFiltered(false);
   if (state.fcMistakesOnly) pool = pool.filter(x => mistakeSet.has(x.id));
   fcQueue = state.fcShuffle ? shuffle(pool) : pool.slice();
   fcIndex = 0;
   fcRevealed = false;
+  fcHistory = [];
+  persistFlashSession();
+  saveState();
   updateHeaderSummary();
+}
+
+function restoreOrBuildFlashQueue() {
+  const saved = state.fcSession;
+  const sig = getFlashFilterSig();
+  if (saved && saved.sig === sig && Array.isArray(saved.queue) && saved.queue.length > 0) {
+    const restored = saved.queue.map(id => VOCAB_MAP.get(id)).filter(Boolean);
+    if (restored.length > 0) {
+      fcQueue = restored;
+      fcIndex = Math.max(0, Math.min(Number(saved.index) || 0, fcQueue.length));
+      fcRevealed = Boolean(saved.revealed);
+      fcHistory = Array.isArray(saved.history) ? saved.history.slice(-60) : [];
+      updateHeaderSummary();
+      return fcIndex > 0;
+    }
+  }
+  rebuildFlashQueue();
+  return false;
+}
+
+function prevFlashcard() {
+  if (!fcHistory.length) {
+    showToast("已经是第一个了");
+    return;
+  }
+  const last = fcHistory.pop();
+  if (last.reinsertedAt !== null && last.reinsertedAt >= 0 && last.reinsertedAt < fcQueue.length && fcQueue[last.reinsertedAt].id === last.itemId) {
+    fcQueue.splice(last.reinsertedAt, 1);
+  }
+  if (last.prevMastered) masteredSet.add(last.itemId);
+  else masteredSet.delete(last.itemId);
+  if (last.prevMistake) mistakeSet.add(last.itemId);
+  else mistakeSet.delete(last.itemId);
+
+  fcIndex = Math.max(0, Math.min(last.prevIndex, fcQueue.length - 1));
+  fcRevealed = true;
+  persistFlashSession();
+  saveState();
+  updateHeaderSummary();
+  renderFlashcard();
+  showToast("已返回上一个");
 }
 
 function renderFlashcard() {
@@ -1884,6 +1980,7 @@ function renderFlashcard() {
         <h3>本轮 ${total} 词已全部刷完！</h3>
         <p>${mCount > 0 ? `其中还有 ${mCount} 个错题，建议趁热打铁再刷一遍。` : "状态拉满，记得切换「考点三连刷」检验冠词、复数和变位！"}</p>
         <div style="display:flex;gap:10px;margin-top:8px;flex-wrap:wrap;justify-content:center;">
+          ${fcHistory.length > 0 ? '<button class="big-btn btn-neutral" style="height:44px;padding:0 16px;" onclick="window.goPrevFlash()">↩ 返回上一个 <span class="kbd-hint">↑</span></button>' : ""}
           ${mCount > 0 ? '<button class="big-btn btn-again" style="height:44px;padding:0 18px;" onclick="startMistakeRound()">重刷错题 (' + mCount + ')</button>' : ""}
           <button class="big-btn btn-primary" style="height:44px;padding:0 20px;" onclick="restartFlashRound()">再来一轮</button>
         </div>
@@ -1972,7 +2069,10 @@ function renderFlashcard() {
         ${frontHtml}
         ${answerHtml}
       </div>
-      <div class="card-foot-hint">${fcRevealed ? "左滑再刷 · 右滑记住了" : "轻点卡片翻面"}</div>
+      <div class="card-foot-hint">
+        <span class="hint-touch">${fcRevealed ? "左滑再刷 · 右滑过 · 轻点收起" : "轻点翻面 · 左滑再刷 · 右滑过"}</span>
+        <span class="hint-desktop">Space 翻面 · ← 再刷一次 · → 过 · ↑ 上一个 · R 朗读</span>
+      </div>
     </article>`;
 
   const cardEl = document.getElementById("activeFlashcard");
@@ -1981,19 +2081,33 @@ function renderFlashcard() {
     speakDe(item.speak, e.currentTarget);
   });
   cardEl.addEventListener("click", () => {
-    if (!fcRevealed) { fcRevealed = true; renderFlashcard(); }
+    fcRevealed = !fcRevealed;
+    persistFlashSession();
+    saveState();
+    renderFlashcard();
   });
   bindSwipeGestures(cardEl);
 
+  const canPrev = fcHistory.length > 0;
   if (!fcRevealed) {
-    actions.className = "fc-actions single";
-    actions.innerHTML = `<button class="big-btn btn-primary" id="fcFlipBtn">显示答案 <span class="kbd-hint">Space</span></button>`;
-    document.getElementById("fcFlipBtn").onclick = () => { fcRevealed = true; renderFlashcard(); };
+    actions.className = "fc-actions pre-flip";
+    actions.innerHTML = `
+      <button class="big-btn btn-prev" id="fcPrevBtn" ${canPrev ? "" : "disabled"} title="返回上一个 (↑)">↩ <span class="prev-text">上一个</span> <span class="kbd-hint">↑</span></button>
+      <button class="big-btn btn-primary" id="fcFlipBtn">显示答案 <span class="kbd-hint">Space</span></button>`;
+    document.getElementById("fcPrevBtn").onclick = () => prevFlashcard();
+    document.getElementById("fcFlipBtn").onclick = () => {
+      fcRevealed = true;
+      persistFlashSession();
+      saveState();
+      renderFlashcard();
+    };
   } else {
     actions.className = "fc-actions";
     actions.innerHTML = `
-      <button class="big-btn btn-again" id="fcAgainBtn">↻ 再刷一次 <span class="kbd-hint">1</span></button>
-      <button class="big-btn btn-good" id="fcGoodBtn">✓ 记住了 <span class="kbd-hint">2</span></button>`;
+      <button class="big-btn btn-prev" id="fcPrevBtn" ${canPrev ? "" : "disabled"} title="返回上一个 (↑)" aria-label="返回上一个">↩<span class="prev-text"> 上一个</span> <span class="kbd-hint">↑</span></button>
+      <button class="big-btn btn-again" id="fcAgainBtn">↻ 再刷一次 <span class="kbd-hint">←</span></button>
+      <button class="big-btn btn-good" id="fcGoodBtn">✓ 过 <span class="kbd-hint">→</span></button>`;
+    document.getElementById("fcPrevBtn").onclick = () => prevFlashcard();
     document.getElementById("fcAgainBtn").onclick = () => rateFlashcard(false);
     document.getElementById("fcGoodBtn").onclick = () => rateFlashcard(true);
   }
@@ -2038,6 +2152,11 @@ function bindSwipeGestures(el) {
 function rateFlashcard(known) {
   const item = fcQueue[fcIndex];
   if (!item) return;
+  const prevMastered = masteredSet.has(item.id);
+  const prevMistake = mistakeSet.has(item.id);
+  const prevIndex = fcIndex;
+  let reinsertedAt = null;
+
   if (known) {
     masteredSet.add(item.id);
     if (mistakeSet.has(item.id)) {
@@ -2051,15 +2170,22 @@ function rateFlashcard(known) {
     // Re-insert 4 cards ahead so user reinforces it within this session
     const insertPos = Math.min(fcQueue.length, fcIndex + 5);
     fcQueue.splice(insertPos, 0, item);
+    reinsertedAt = insertPos;
     fcIndex++;
     showToast("已加入错题，稍后重现");
   }
+
+  fcHistory.push({ prevIndex, itemId: item.id, prevMastered, prevMistake, reinsertedAt });
+  if (fcHistory.length > 60) fcHistory.shift();
+
   fcRevealed = false;
+  persistFlashSession();
   saveState();
   updateHeaderSummary();
   renderFlashcard();
 }
 
+window.goPrevFlash = () => prevFlashcard();
 window.toggleFcMistake = function() {
   state.fcMistakesOnly = !state.fcMistakesOnly;
   saveState();
@@ -2078,6 +2204,59 @@ window.restartFlashRound = function() {
 };
 
 /* ================= CORE DRILLS (三连刷) ================= */
+function getDrillFilterSig() {
+  return `${state.lessons.join(",")}|${state.tier}|${state.drillMistakesOnly ? 1 : 0}`;
+}
+
+function serializeDrillQ(q) {
+  if (!q) return null;
+  return { id: q.item.id, type: q.type, drillIdx: q.drillIdx ?? -1, options: q.options || null };
+}
+
+function hydrateDrillQ(s) {
+  if (!s) return null;
+  const item = VOCAB_MAP.get(s.id);
+  if (!item) return null;
+  const q = { item, type: s.type };
+  if (s.type === "verb") {
+    const idx = Number(s.drillIdx);
+    if (!item.drills || !item.drills[idx]) return null;
+    q.drillIdx = idx;
+    q.drill = item.drills[idx];
+  }
+  if (s.options) q.options = s.options;
+  return q;
+}
+
+function ensureDrillOptions(q) {
+  if (!q) return q;
+  if (q.type === "plural" && !q.options) {
+    q.options = shuffle([
+      { text: q.item.plural, correct: true },
+      ...q.item.plDistractors.map(t => ({ text: t, correct: false }))
+    ]);
+  } else if (q.type === "verb" && !q.options) {
+    q.options = shuffle([
+      { text: q.drill.answer, correct: true },
+      ...q.drill.distractors.map(t => ({ text: t, correct: false }))
+    ]);
+  }
+  return q;
+}
+
+function persistDrillSession() {
+  if (!state.drillSessions) state.drillSessions = {};
+  state.drillSessions[state.drillSub] = {
+    sig: getDrillFilterSig(),
+    queue: drillQueue.map(serializeDrillQ),
+    current: serializeDrillQ(drillCurrent),
+    history: drillHistory.slice(-40),
+    streak: drillStreak,
+    right: drillSessionRight,
+    total: drillSessionTotal
+  };
+}
+
 function getDrillPool(ignoreMistakeFlag = false) {
   const base = getBaseFiltered(true); // ignore POS filter so drill subtabs always work cleanly
   const out = [];
@@ -2096,9 +2275,9 @@ function getDrillPool(ignoreMistakeFlag = false) {
   } else if (state.drillSub === "verb") {
     for (const item of base) {
       if (item.pos === "动词" && item.isSpecial && item.drills && item.drills.length) {
-        for (const dr of item.drills) {
-          out.push({ item, type: "verb", drill: dr });
-        }
+        item.drills.forEach((dr, drillIdx) => {
+          out.push({ item, type: "verb", drill: dr, drillIdx });
+        });
       }
     }
   }
@@ -2108,14 +2287,44 @@ function getDrillPool(ignoreMistakeFlag = false) {
   return out;
 }
 
-function rebuildDrillQueue() {
+function rebuildDrillQueue(resetStats = false) {
   clearTimeout(autoNextTimer);
   const pool = getDrillPool(false);
   drillQueue = shuffle(pool);
   drillCurrent = null;
   drillAnswered = false;
+  drillHistory = [];
+  if (resetStats) {
+    drillStreak = 0;
+    drillSessionRight = 0;
+    drillSessionTotal = 0;
+  }
   nextDrillQuestion(false);
+  persistDrillSession();
+  saveState();
   updateHeaderSummary();
+}
+
+function restoreOrBuildDrillQueue() {
+  clearTimeout(autoNextTimer);
+  const saved = state.drillSessions && state.drillSessions[state.drillSub];
+  const sig = getDrillFilterSig();
+  if (saved && saved.sig === sig && saved.current) {
+    const cur = hydrateDrillQ(saved.current);
+    if (cur) {
+      drillCurrent = ensureDrillOptions(cur);
+      drillQueue = Array.isArray(saved.queue) ? saved.queue.map(hydrateDrillQ).filter(Boolean) : [];
+      drillHistory = Array.isArray(saved.history) ? saved.history.slice(-40) : [];
+      drillStreak = Number(saved.streak) || 0;
+      drillSessionRight = Number(saved.right) || 0;
+      drillSessionTotal = Number(saved.total) || 0;
+      drillAnswered = false;
+      updateHeaderSummary();
+      return drillSessionTotal > 0;
+    }
+  }
+  rebuildDrillQueue(true);
+  return false;
 }
 
 function nextDrillQuestion(shouldRender = true) {
@@ -2124,34 +2333,71 @@ function nextDrillQuestion(shouldRender = true) {
     const pool = getDrillPool(false);
     if (!pool.length) {
       drillCurrent = null;
+      persistDrillSession();
+      saveState();
       if (shouldRender) renderDrill();
       return;
     }
     drillQueue = shuffle(pool);
   }
   const q = drillQueue.shift();
-  // Prepare shuffled options for plural / verb
-  if (q.type === "plural") {
-    const correctDisplay = q.item.plural;
-    q.options = shuffle([
-      { text: correctDisplay, correct: true },
-      ...q.item.plDistractors.map(t => ({ text: t, correct: false }))
-    ]);
-  } else if (q.type === "verb") {
-    q.options = shuffle([
-      { text: q.drill.answer, correct: true },
-      ...q.drill.distractors.map(t => ({ text: t, correct: false }))
-    ]);
-  }
-  drillCurrent = q;
+  q.options = null;
+  drillCurrent = ensureDrillOptions(q);
   drillAnswered = false;
+  persistDrillSession();
+  saveState();
   if (shouldRender) renderDrill();
+}
+
+function prevDrillQuestion() {
+  clearTimeout(autoNextTimer);
+  if (!drillHistory.length) {
+    showToast("已经是第一题了");
+    return;
+  }
+  const wasOnFeedback = drillAnswered;
+  const last = drillHistory.pop();
+  const prevQ = hydrateDrillQ(last.q);
+  if (!prevQ) return;
+
+  // Roll back re-inserted wrong copy if any
+  if (last.reinsertedAt !== null && last.reinsertedAt >= 0 && last.reinsertedAt < drillQueue.length) {
+    const cand = drillQueue[last.reinsertedAt];
+    if (cand && cand.item.id === prevQ.item.id) drillQueue.splice(last.reinsertedAt, 1);
+  }
+  // If we already moved on to the next question, put current question back at front of queue
+  if (!wasOnFeedback && drillCurrent) {
+    drillQueue.unshift(drillCurrent);
+  }
+
+  // Restore stats & word mastery state
+  drillSessionTotal = Math.max(0, drillSessionTotal - 1);
+  if (last.wasCorrect) drillSessionRight = Math.max(0, drillSessionRight - 1);
+  drillStreak = last.prevStreak;
+  if (last.prevMastered) masteredSet.add(prevQ.item.id);
+  else masteredSet.delete(prevQ.item.id);
+  if (last.prevMistake) mistakeSet.add(prevQ.item.id);
+  else mistakeSet.delete(prevQ.item.id);
+
+  drillCurrent = ensureDrillOptions(prevQ);
+  drillAnswered = false;
+  persistDrillSession();
+  saveState();
+  updateHeaderSummary();
+  renderDrill();
+  showToast(wasOnFeedback ? "已撤回本题，请重选" : "已返回上一题");
 }
 
 function renderDrill() {
   document.querySelectorAll("#drillSubTabs .drill-tab").forEach(b => b.classList.toggle("active", b.dataset.sub === state.drillSub));
   const mBtn = document.getElementById("drillMistakeBtn");
   mBtn.classList.toggle("warn-active", state.drillMistakesOnly);
+
+  const prevBtn = document.getElementById("drillPrevBtn");
+  if (prevBtn) {
+    prevBtn.disabled = drillHistory.length === 0;
+    prevBtn.style.opacity = drillHistory.length === 0 ? "0.42" : "1";
+  }
 
   const inpToggle = document.getElementById("drillInputToggle");
   if (state.drillSub === "article") {
@@ -2303,6 +2549,11 @@ function renderDrillOptionsOrSpell(q, placeholder) {
 }
 
 function recordDrillOutcome(item, isCorrect, detailHtml, speakText) {
+  const prevMastered = masteredSet.has(item.id);
+  const prevMistake = mistakeSet.has(item.id);
+  const prevStreak = drillStreak;
+  let reinsertedAt = null;
+
   drillAnswered = true;
   drillSessionTotal++;
   if (isCorrect) {
@@ -2318,10 +2569,26 @@ function recordDrillOutcome(item, isCorrect, detailHtml, speakText) {
     mistakeSet.add(item.id);
     masteredSet.delete(item.id);
     // Re-queue wrong item soon
-    drillQueue.splice(Math.min(drillQueue.length, 3), 0, drillCurrent);
+    const insertPos = Math.min(drillQueue.length, 3);
+    drillQueue.splice(insertPos, 0, drillCurrent);
+    reinsertedAt = insertPos;
   }
+
+  drillHistory.push({
+    q: serializeDrillQ(drillCurrent),
+    wasCorrect: isCorrect,
+    prevMastered,
+    prevMistake,
+    prevStreak,
+    reinsertedAt
+  });
+  if (drillHistory.length > 40) drillHistory.shift();
+
+  persistDrillSession();
   saveState();
   updateHeaderSummary();
+  const prevBtn = document.getElementById("drillPrevBtn");
+  if (prevBtn) { prevBtn.disabled = false; prevBtn.style.opacity = "1"; }
   document.getElementById("drillStreak").textContent = `🔥 ${drillStreak} 连击`;
   document.getElementById("drillAcc").textContent = `本轮 ${Math.round((drillSessionRight / drillSessionTotal) * 100)}% (${drillSessionRight}/${drillSessionTotal})`;
 
@@ -2450,7 +2717,7 @@ function handleSpellSubmit() {
 window.clearDrillMistakeFilter = function() {
   state.drillMistakesOnly = false;
   saveState();
-  rebuildDrillQueue();
+  rebuildDrillQueue(true);
   renderDrill();
 };
 
@@ -2625,8 +2892,8 @@ function renderFilterSheet() {
 function onFilterChanged() {
   saveState();
   renderFilterSheet();
-  rebuildFlashQueue();
-  rebuildDrillQueue();
+  restoreOrBuildFlashQueue();
+  restoreOrBuildDrillQueue();
   if (state.tab === "flash") renderFlashcard();
   else if (state.tab === "drill") renderDrill();
   else if (state.tab === "list") renderWordList();
@@ -2694,11 +2961,13 @@ document.getElementById("slowSpeechSwitch").onclick = () => {
 };
 
 document.getElementById("resetProgressBtn").onclick = () => {
-  if (!confirm("确定清空所有已掌握和错题记录吗？")) return;
+  if (!confirm("确定清空所有已掌握、错题和当前刷词进度吗？")) return;
   masteredSet.clear();
   mistakeSet.clear();
   drillStreak = 0; drillSessionRight = 0; drillSessionTotal = 0;
   state.bestStreak = 0;
+  state.fcSession = null;
+  state.drillSessions = {};
   saveState();
   onFilterChanged();
   showToast("学习记录已清空");
@@ -2709,6 +2978,7 @@ document.querySelectorAll("#fcModeGroup .seg-btn").forEach(btn => {
   btn.onclick = () => {
     state.fcMode = btn.dataset.fcmode;
     fcRevealed = false;
+    persistFlashSession();
     saveState();
     renderFlashcard();
   };
@@ -2724,11 +2994,14 @@ document.getElementById("fcShuffleBtn").onclick = () => {
 document.getElementById("fcMistakeBtn").onclick = () => window.toggleFcMistake();
 
 // Drill controls
+document.getElementById("drillPrevBtn").onclick = () => prevDrillQuestion();
+
 document.querySelectorAll("#drillSubTabs .drill-tab").forEach(btn => {
   btn.onclick = () => {
+    persistDrillSession();
     state.drillSub = btn.dataset.sub;
     saveState();
-    rebuildDrillQueue();
+    restoreOrBuildDrillQueue();
     renderDrill();
   };
 });
@@ -2736,7 +3009,7 @@ document.querySelectorAll("#drillSubTabs .drill-tab").forEach(btn => {
 document.getElementById("drillMistakeBtn").onclick = () => {
   state.drillMistakesOnly = !state.drillMistakesOnly;
   saveState();
-  rebuildDrillQueue();
+  rebuildDrillQueue(true);
   renderDrill();
 };
 
@@ -2780,20 +3053,40 @@ document.addEventListener("keydown", e => {
   const tag = (e.target && e.target.tagName) || "";
   if (tag === "INPUT" || tag === "TEXTAREA") return;
 
-  if (state.tab === "flash" && fcQueue[fcIndex]) {
-    if (e.code === "Space") {
+  if (state.tab === "flash") {
+    if (e.key === "ArrowUp") {
       e.preventDefault();
-      if (!fcRevealed) { fcRevealed = true; renderFlashcard(); }
-    } else if (fcRevealed && (e.key === "1" || e.key === "ArrowLeft")) {
+      prevFlashcard();
+      return;
+    }
+    if (!fcQueue[fcIndex]) return;
+    if (e.code === "Space" || e.key === "ArrowDown") {
+      e.preventDefault();
+      fcRevealed = !fcRevealed;
+      persistFlashSession();
+      saveState();
+      renderFlashcard();
+    } else if (e.key === "ArrowLeft" || (fcRevealed && e.key === "1")) {
+      e.preventDefault();
       rateFlashcard(false);
-    } else if (fcRevealed && (e.key === "2" || e.key === "ArrowRight")) {
+    } else if (e.key === "ArrowRight" || (fcRevealed && e.key === "2")) {
+      e.preventDefault();
       rateFlashcard(true);
     } else if (e.key.toLowerCase() === "r") {
       speakDe(fcQueue[fcIndex].speak);
     }
-  } else if (state.tab === "drill" && drillCurrent) {
+  } else if (state.tab === "drill") {
+    if (e.key === "ArrowUp") {
+      e.preventDefault();
+      prevDrillQuestion();
+      return;
+    }
+    if (!drillCurrent) return;
     if (drillAnswered) {
-      if (e.code === "Space" || e.key === "Enter") { e.preventDefault(); nextDrillQuestion(true); }
+      if (e.code === "Space" || e.key === "Enter" || e.key === "ArrowRight") {
+        e.preventDefault();
+        nextDrillQuestion(true);
+      }
       return;
     }
     if (drillCurrent.type === "article") {
@@ -2812,10 +3105,15 @@ document.addEventListener("keydown", e => {
 
 /* ================= INIT ================= */
 applyTheme();
-rebuildFlashQueue();
-rebuildDrillQueue();
+const resumedFlash = restoreOrBuildFlashQueue();
+const resumedDrill = restoreOrBuildDrillQueue();
 switchTab(state.tab);
 updateHeaderSummary();
+if (state.tab === "flash" && resumedFlash && fcQueue.length) {
+  showToast(`已恢复上次进度（第 ${Math.min(fcIndex + 1, fcQueue.length)} / ${fcQueue.length} 词）`);
+} else if (state.tab === "drill" && resumedDrill) {
+  showToast(`已恢复上次三连刷进度（已刷 ${drillSessionTotal} 题）`);
+}
 </script>
 </body>
 </html>
